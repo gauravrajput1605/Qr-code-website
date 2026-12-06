@@ -1,11 +1,22 @@
 import { db } from '../db/index.js';
 import { env } from '../config/env.js';
 
-export async function getPublicBaseUrl(executor = db) {
+export async function getPublicBaseUrl(executor = db, req = null) {
   const row = await executor.get(
     "SELECT setting_value FROM app_settings WHERE setting_key = 'public_app_url'"
   );
-  return (row?.setting_value || env.publicAppUrl).replace(/\/+$/, '');
+  const stored = (row?.setting_value || env.publicAppUrl || '').replace(/\/+$/, '');
+  if (stored && !stored.includes('localhost') && !stored.includes('127.0.0.1')) {
+    return stored;
+  }
+  if (req && req.get('host')) {
+    const host = req.get('host');
+    if (!host.includes('localhost') && !host.includes('127.0.0.1')) {
+      const proto = req.headers['x-forwarded-proto']?.toString().split(',')[0].trim() || req.protocol || 'https';
+      return `${proto}://${host}`.replace(/\/+$/, '');
+    }
+  }
+  return stored || 'http://localhost:5173';
 }
 
 export async function generateNextQrCodeId(prefixRaw, executor = db) {
@@ -155,7 +166,7 @@ export async function getProductFullByPublicId(publicId) {
   return hydrateProduct(row);
 }
 
-export async function createProduct(payload) {
+export async function createProduct(payload, req = null) {
   const company = await db.get('SELECT * FROM companies WHERE id = ?', [Number(payload.company_id)]);
   if (!company) {
     throw new Error('Selected company not found.');
@@ -163,7 +174,7 @@ export async function createProduct(payload) {
 
   const productId = await db.transaction(async (tx) => {
     const qrCodeId = await generateNextQrCodeId(company.qr_prefix || 'SAMF-143', tx);
-    const baseUrl = await getPublicBaseUrl(tx);
+    const baseUrl = await getPublicBaseUrl(tx, req);
     const publicUrl = `${baseUrl}/product/${qrCodeId}`;
 
     const prodRes = await tx.run(

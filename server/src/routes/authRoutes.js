@@ -13,6 +13,15 @@ const registerSchema = z.object({
   password: z.string().min(8, 'Password must be at least 8 characters.'),
 });
 
+function setAuthCookie(req, res, token) {
+  res.cookie('agri_qr_token', token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https'),
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+}
+
 router.post('/register', async (req, res, next) => {
   try {
     const parsed = registerSchema.safeParse(req.body);
@@ -38,12 +47,7 @@ router.post('/register', async (req, res, next) => {
     );
 
     const token = signAuthToken(user);
-    res.cookie('agri_qr_token', token, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: env.nodeEnv === 'production',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    setAuthCookie(req, res, token);
 
     return res.status(201).json({ token, user });
   } catch (err) {
@@ -81,12 +85,7 @@ router.post('/login', async (req, res, next) => {
 
     const token = signAuthToken(admin);
 
-    res.cookie('agri_qr_token', token, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: env.nodeEnv === 'production',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    setAuthCookie(req, res, token);
 
     return res.json({
       token,
@@ -102,11 +101,11 @@ router.post('/login', async (req, res, next) => {
   }
 });
 
-router.post('/logout', (_req, res) => {
+router.post('/logout', (req, res) => {
   res.clearCookie('agri_qr_token', {
     httpOnly: true,
     sameSite: 'lax',
-    secure: env.nodeEnv === 'production',
+    secure: Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https'),
   });
   return res.json({ message: 'Logged out successfully.' });
 });

@@ -192,7 +192,7 @@ router.post('/:productId/regenerate', async (req, res, next) => {
 
     // Keep qr_code_id and public_id permanent! Only update base domain if settings changed,
     // and record the regeneration event.
-    const baseUrl = await getPublicBaseUrl();
+    const baseUrl = await getPublicBaseUrl(db, req);
     const permanentUrl = `${baseUrl}/product/${item.public_id}`;
 
     await db.run(

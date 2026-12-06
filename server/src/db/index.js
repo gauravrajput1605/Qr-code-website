@@ -1,7 +1,6 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
 import { env } from '../config/env.js';
 
@@ -9,7 +8,9 @@ const { Pool } = pg;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-let sqliteDb = null;
+let nativeSqliteDb = null;
+let sqlJsDb = null;
+let inSqlJsTransaction = false;
 let pgPool = null;
 
 function convertPlaceholders(sql) {
@@ -31,6 +32,12 @@ function convertPlaceholders(sql) {
   return result;
 }
 
+function persistSqlJs() {
+  if (!sqlJsDb || inSqlJsTransaction) return;
+  const data = sqlJsDb.export();
+  fs.writeFileSync(env.sqlitePath, Buffer.from(data));
+}
+
 function makeExecutor(pgClient = null) {
   const isPg = env.dbClient === 'postgres' || env.dbClient === 'postgresql';
 
@@ -42,8 +49,18 @@ function makeExecutor(pgClient = null) {
         const res = await target.query(convertPlaceholders(sql), params);
         return { rows: res.rows, rowCount: res.rowCount };
       }
-      const stmt = sqliteDb.prepare(sql);
-      const rows = stmt.all(...params);
+      if (nativeSqliteDb) {
+        const stmt = nativeSqliteDb.prepare(sql);
+        const rows = stmt.all(...params);
+        return { rows, rowCount: rows.length };
+      }
+      const stmt = sqlJsDb.prepare(sql);
+      stmt.bind(params);
+      const rows = [];
+      while (stmt.step()) {
+        rows.push(stmt.getAsObject());
+      }
+      stmt.free();
       return { rows, rowCount: rows.length };
     },
 
@@ -68,15 +85,42 @@ function makeExecutor(pgClient = null) {
           rows: res.rows || [],
         };
       }
-      const stmt = sqliteDb.prepare(sql);
-      const info = stmt.run(...params);
+      if (nativeSqliteDb) {
+        const stmt = nativeSqliteDb.prepare(sql);
+        const info = stmt.run(...params);
+        return {
+          lastInsertId: Number(info.lastInsertRowid ?? 0),
+          changes: Number(info.changes ?? 0),
+          rows: [],
+        };
+      }
+      sqlJsDb.run(sql, params);
+      const changesRes = sqlJsDb.exec('SELECT changes() AS c, last_insert_rowid() AS id');
+      const row = changesRes?.[0]?.values?.[0] || [0, 0];
+      persistSqlJs();
       return {
-        lastInsertId: Number(info.lastInsertRowid ?? 0),
-        changes: Number(info.changes ?? 0),
+        lastInsertId: Number(row[1] ?? 0),
+        changes: Number(row[0] ?? 0),
         rows: [],
       };
     },
   };
+}
+
+function runSqliteMigrations(execFn, queryFn) {
+  const userCols = queryFn('PRAGMA table_info(admin_users)');
+  if (!userCols.some((c) => c.name === 'is_active')) {
+    execFn('ALTER TABLE admin_users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+  }
+  const cols = queryFn('PRAGMA table_info(products)');
+  if (!cols.some((c) => c.name === 'specifications_text')) {
+    execFn("ALTER TABLE products ADD COLUMN specifications_text TEXT DEFAULT ''");
+  }
+  const coCols = queryFn('PRAGMA table_info(companies)');
+  if (!coCols.some((c) => c.name === 'owner_user_id')) {
+    execFn('ALTER TABLE companies ADD COLUMN owner_user_id INTEGER');
+  }
+  execFn('CREATE INDEX IF NOT EXISTS idx_companies_owner ON companies(owner_user_id)');
 }
 
 export async function initDb() {
@@ -100,24 +144,37 @@ export async function initDb() {
     console.log('[DB] Connected to PostgreSQL and verified schema.');
   } else {
     fs.mkdirSync(path.dirname(env.sqlitePath), { recursive: true });
-    sqliteDb = new DatabaseSync(env.sqlitePath);
     const schemaPath = path.join(__dirname, 'schema.sqlite.sql');
     const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
-    sqliteDb.exec(schemaSql);
-    const userCols = sqliteDb.prepare('PRAGMA table_info(admin_users)').all();
-    if (!userCols.some((c) => c.name === 'is_active')) {
-      sqliteDb.exec('ALTER TABLE admin_users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      nativeSqliteDb = new DatabaseSync(env.sqlitePath);
+      nativeSqliteDb.exec(schemaSql);
+      runSqliteMigrations(
+        (s) => nativeSqliteDb.exec(s),
+        (s) => nativeSqliteDb.prepare(s).all()
+      );
+      console.log(`[DB] Connected to SQLite (node:sqlite) at ${env.sqlitePath}`);
+    } catch {
+      const { default: initSqlJs } = await import('sql.js');
+      const SQL = await initSqlJs();
+      const existingBytes = fs.existsSync(env.sqlitePath) ? fs.readFileSync(env.sqlitePath) : null;
+      sqlJsDb = existingBytes ? new SQL.Database(existingBytes) : new SQL.Database();
+      sqlJsDb.exec(schemaSql);
+      runSqliteMigrations(
+        (s) => sqlJsDb.exec(s),
+        (s) => {
+          const stmt = sqlJsDb.prepare(s);
+          const out = [];
+          while (stmt.step()) out.push(stmt.getAsObject());
+          stmt.free();
+          return out;
+        }
+      );
+      persistSqlJs();
+      console.log(`[DB] Connected to SQLite (sql.js fallback) at ${env.sqlitePath}`);
     }
-    const cols = sqliteDb.prepare('PRAGMA table_info(products)').all();
-    if (!cols.some((c) => c.name === 'specifications_text')) {
-      sqliteDb.exec("ALTER TABLE products ADD COLUMN specifications_text TEXT DEFAULT ''");
-    }
-    const coCols = sqliteDb.prepare('PRAGMA table_info(companies)').all();
-    if (!coCols.some((c) => c.name === 'owner_user_id')) {
-      sqliteDb.exec('ALTER TABLE companies ADD COLUMN owner_user_id INTEGER');
-    }
-    sqliteDb.exec('CREATE INDEX IF NOT EXISTS idx_companies_owner ON companies(owner_user_id)');
-    console.log(`[DB] Connected to SQLite at ${env.sqlitePath}`);
   }
 }
 
@@ -143,17 +200,32 @@ export const db = {
       } finally {
         client.release();
       }
-    } else {
+    }
+    if (nativeSqliteDb) {
       const tx = makeExecutor();
-      sqliteDb.exec('BEGIN');
+      nativeSqliteDb.exec('BEGIN');
       try {
         const result = await fn(tx);
-        sqliteDb.exec('COMMIT');
+        nativeSqliteDb.exec('COMMIT');
         return result;
       } catch (err) {
-        sqliteDb.exec('ROLLBACK');
+        nativeSqliteDb.exec('ROLLBACK');
         throw err;
       }
+    }
+    const tx = makeExecutor();
+    inSqlJsTransaction = true;
+    sqlJsDb.exec('BEGIN');
+    try {
+      const result = await fn(tx);
+      sqlJsDb.exec('COMMIT');
+      inSqlJsTransaction = false;
+      persistSqlJs();
+      return result;
+    } catch (err) {
+      sqlJsDb.exec('ROLLBACK');
+      inSqlJsTransaction = false;
+      throw err;
     }
   },
 };

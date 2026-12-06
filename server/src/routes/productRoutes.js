@@ -142,7 +142,7 @@ router.post('/', async (req, res, next) => {
     if (!isAdminUser(req.user) && company.owner_user_id !== req.user.id) {
       return res.status(403).json({ error: 'You can only add products under your own company.' });
     }
-    const product = await createProduct(parsed.data);
+    const product = await createProduct(parsed.data, req);
     return res.status(201).json({ product });
   } catch (err) {
     return next(err);

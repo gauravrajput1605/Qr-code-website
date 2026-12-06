@@ -32,7 +32,10 @@ app.use(
 
 app.use(
   cors({
-    origin: env.clientOrigin === '*' ? true : env.clientOrigin.split(',').map((o) => o.trim()),
+    origin:
+      env.clientOrigin === '*' || (env.nodeEnv === 'production' && !process.env.CLIENT_ORIGIN)
+        ? true
+        : env.clientOrigin.split(',').map((o) => o.trim()),
     credentials: true,
   })
 );
